@@ -55,6 +55,7 @@ class WorkflowTest(unittest.TestCase):
 
     def invoke(self, cmd, **kwargs):
         if cmd[0] != "codex":
+            self.assertEqual(cmd[0], sys.executable, "Only a configured check may really run")
             return self.real_run(cmd, **kwargs)
         work = kwargs["cwd"]
         role = work.name
@@ -288,6 +289,89 @@ class WorkflowTest(unittest.TestCase):
         self.session = "same"
         with self.assertRaisesRegex(SystemExit, "Unexpected session"):
             run.main(self.start)
+
+    def adapt(self, cmd, **kwargs):
+        """A stand-in for the Claude Code adapter that edits the workspace like the Codex stand-in."""
+        if not cmd[0].endswith("/claude-code.sh"):
+            return self.invoke(cmd, **kwargs)
+        flags = dict(arg[2:].split("=", 1) for arg in cmd[1:])
+        self.adapter_calls.append(flags)
+        self.invoke(["codex"], cwd=kwargs["cwd"], stdout=io.StringIO())
+        resume = Path(flags["resume-state"])
+        if not resume.exists():
+            resume.write_text(json.dumps({"session_id": kwargs["cwd"].name + "-id"}))
+        Path(flags["log"].removesuffix(".log") + ".last-message.txt").write_text(self.report)
+
+    def test_adapter_runs_every_turn_and_resumes_the_role_session(self):
+        self.adapter_calls = []
+        self.tested = "tested"
+        start = [*self.start, "--config", str(self.config), "--agent", "claude-code", "--claude-alias", "wf"]
+        with patch.object(run.subprocess, "run", side_effect=self.adapt):
+            self.assertEqual(run.main(start), 0)
+            self.assertEqual(run.main(["repair", str(self.out), "model", "refine state"]), 0)
+            self.assertEqual(run.main(["repair", str(self.out), "properties", "check timing"]), 0)
+        resumes = [Path(c["resume-state"]).name for c in self.adapter_calls]
+        self.assertEqual(
+            resumes,
+            ["model.resume.json", "02-actions.resume.json", "properties.resume.json"]
+            + ["model.resume.json", "05-actions.resume.json", "properties.resume.json"]
+            + ["properties.resume.json"],
+        )
+        self.assertTrue(all(c["effort"] == "high" and c["claude-alias"] == "wf" for c in self.adapter_calls))
+        self.assertIn("refine state", Path(self.adapter_calls[3]["prompt-file"]).read_text())
+        state = json.loads((self.out / "run.json").read_text())
+        self.assertEqual(state["sessions"]["model"], "model-id")
+        self.assertEqual(state["agent"], "claude-code")
+
+    def test_adapter_turns_keep_the_llm_and_account_of_the_start(self):
+        work = {"CLAUDE_MODEL": "sonnet", "CLAUDE_ALIAS": "work"}
+        other = {"CLAUDE_MODEL": "haiku", "CLAUDE_ALIAS": "other"}
+        flags = ["--model", "opus", "--claude-alias", "wf"]
+        for variable in work:
+            os.environ.pop(variable, None)
+        for name, extra, first, later, expected in (
+            ("unset", [], work, {}, ("sonnet", "work")),
+            ("changed", [], work, other, ("sonnet", "work")),
+            ("added", [], {}, other, ("", "claude")),
+            ("flags", flags, work, other, ("opus", "wf")),
+        ):
+            with self.subTest(name=name), patch.object(run.subprocess, "run", side_effect=self.adapt):
+                self.adapter_calls, out = [], str(self.root / name)
+                with patch.dict(os.environ, first):
+                    start = ["start", str(self.case), out, *self.start[3:], "--agent", "claude-code", *extra]
+                    self.assertEqual(run.main(start), 0)
+                with patch.dict(os.environ, later):
+                    self.assertEqual(run.main(["repair", out, "model", "refine state"]), 0)
+                    self.assertEqual(self.run_all(None, "check", out), 0)
+                used = [(call.get("model"), call.get("claude-alias")) for call in self.adapter_calls]
+                self.assertEqual(used, [expected] * 5)
+
+    def test_adapter_failure_fails_the_run(self):
+        def fail(cmd, **kwargs):
+            if not cmd[0].endswith("/claude-code.sh"):
+                return self.invoke(cmd, **kwargs)
+            raise subprocess.CalledProcessError(75, cmd)
+
+        with patch.object(run.subprocess, "run", side_effect=fail), self.assertRaises(SystemExit):
+            run.main([*self.start, "--agent", "claude-code"])
+        self.assertEqual(json.loads((self.out / "run.json").read_text())["status"], "failed")
+
+    def test_adapter_without_answer_fails_the_run(self):
+        def silent(cmd, **kwargs):
+            self.adapter_calls = []
+            self.adapt(cmd, **kwargs)
+            if cmd[0].endswith("/claude-code.sh"):
+                Path(cmd[2].removeprefix("--log=").removesuffix(".log") + ".last-message.txt").unlink()
+
+        with patch.object(run.subprocess, "run", side_effect=silent), self.assertRaisesRegex(SystemExit, "Incomplete"):
+            run.main([*self.start, "--agent", "claude-code"])
+        self.assertEqual(json.loads((self.out / "run.json").read_text())["status"], "failed")
+
+    def test_codex_runs_without_agent(self):
+        with patch.dict(os.environ, CLAUDE_MODEL="sonnet", CLAUDE_ALIAS="work"):
+            self.assertEqual(run.main(self.start), 0)
+        self.assertTrue(all(cmd[0] == "codex" and "--model" not in cmd for _, cmd in self.calls))
+        self.assertNotIn("agent", json.loads((self.out / "run.json").read_text()))
 
 
 if __name__ == "__main__":

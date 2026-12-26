@@ -144,49 +144,57 @@ def edit(run, state, role, feedback="", workspace=None):
     state["status"] = f"running {turn}"
     save(run, state)
     prompt = (run / f"{role}.prompt.md").read_text()
-    command = [
-        "codex",
-        "exec",
-        "--json",
-        "--skip-git-repo-check",
-        "--ignore-user-config",
-        "--sandbox",
-        "workspace-write",
-        "-c",
-        'approval_policy="never"',
-        "-c",
-        "sandbox_workspace_write.network_access=true",
-    ]
-    if state["model"]:
-        command += ["--model", state["model"]]
     if prior:
-        command += ["resume", prior]
         prompt += "\n\nResume this role. Reread the current files before editing.\n" + feedback
     print(f"{turn} {'resume' if prior else 'start'}", flush=True)
-    log = run / f"{turn}.jsonl"
     original = snapshot(work)
-    try:
-        with log.open("x") as stream:
-            subprocess.run(
-                [*command, "-"],
-                input=prompt,
-                text=True,
-                cwd=work,
-                stdout=stream,
-                check=True,
-            )
-    finally:
-        record_changes(run, turn, original, snapshot(work))
-    sid, report, completed = None, "", False
-    with log.open() as stream:
-        for line in stream:
-            event = json.loads(line)
-            if event["type"] == "thread.started":
-                sid = event["thread_id"]
-            elif event["type"] == "item.completed" and event["item"]["type"] == "agent_message":
-                report = event["item"]["text"].strip()
-            elif event["type"] == "turn.completed":
-                completed = True
+    if state.get("agent"):
+        try:
+            sid, report, log = adapter_turn(run, state, role if workspace is None else turn, turn, work, prompt)
+            completed = True
+        finally:
+            record_changes(run, turn, original, snapshot(work))
+    else:
+        command = [
+            "codex",
+            "exec",
+            "--json",
+            "--skip-git-repo-check",
+            "--ignore-user-config",
+            "--sandbox",
+            "workspace-write",
+            "-c",
+            'approval_policy="never"',
+            "-c",
+            "sandbox_workspace_write.network_access=true",
+        ]
+        if state["model"]:
+            command += ["--model", state["model"]]
+        if prior:
+            command += ["resume", prior]
+        log = run / f"{turn}.jsonl"
+        try:
+            with log.open("x") as stream:
+                subprocess.run(
+                    [*command, "-"],
+                    input=prompt,
+                    text=True,
+                    cwd=work,
+                    stdout=stream,
+                    check=True,
+                )
+        finally:
+            record_changes(run, turn, original, snapshot(work))
+        sid, report, completed = None, "", False
+        with log.open() as stream:
+            for line in stream:
+                event = json.loads(line)
+                if event["type"] == "thread.started":
+                    sid = event["thread_id"]
+                elif event["type"] == "item.completed" and event["item"]["type"] == "agent_message":
+                    report = event["item"]["text"].strip()
+                elif event["type"] == "turn.completed":
+                    completed = True
     if not sid or not report or not completed:
         raise ValueError(f"Incomplete turn, see {log}")
     if (prior and sid != prior) or (not prior and sid in state["sessions"].values()):
@@ -203,6 +211,33 @@ def edit(run, state, role, feedback="", workspace=None):
     output.write_text(report + "\n")
     state.setdefault("reports", {})[role] = str(output.relative_to(run))
     save(run, state)
+
+
+def adapter_turn(run, state, resume_name, turn, work, prompt):
+    """Run one turn through Specular's adapter for the agent. Its files stay in the run directory.
+
+    A session keeps its resume state in run/<resume_name>.resume.json: the model and property roles reuse theirs
+    on repair, and every turn of the other steps starts a session of its own.
+    """
+    prompt_file, log = run / f"{turn}.prompt.md", run / f"{turn}.log"
+    prompt_file.write_text(prompt)
+    resume = run / f"{resume_name}.resume.json"
+    command = [
+        str(HERE.parents[2] / "scripts/launch/adapters" / f"{state['agent']}.sh"),
+        f"--prompt-file={prompt_file}",
+        f"--log={log}",
+        f"--resume-state={resume}",
+        f"--effort={state['effort']}",
+        # Pass this even when it is empty: without the flag, the adapter reads CLAUDE_MODEL.
+        f"--model={state['model'] or ''}",
+    ]
+    if state.get("claude_alias"):
+        command.append(f"--claude-alias={state['claude_alias']}")
+    subprocess.run(command, cwd=work, stdin=subprocess.DEVNULL, check=True)
+    answer = run / f"{turn}.last-message.txt"
+    report = answer.read_text().strip() if answer.is_file() else ""
+    sid = json.loads(resume.read_text()).get("session_id") if resume.is_file() else None
+    return sid, report, log
 
 
 def test_actions(run, state):
@@ -302,6 +337,9 @@ def main(argv=None):
     start.add_argument("--config", type=Path, default=HERE / "default.json")
     start.add_argument("--model")
     start.add_argument("--round3", action="store_true", help="Add the TLC review if the config does not list it")
+    start.add_argument("--agent", choices=["claude-code"], help="Run every step through this Specular adapter")
+    start.add_argument("--effort", help="Reasoning effort for --agent (default: high)")
+    start.add_argument("--claude-alias", help="Claude configuration directory ~/.NAME for --agent claude-code")
     check = commands.add_parser("check", help="Check a finished run again in a fresh workspace")
     check.add_argument("run", type=Path)
     repair = commands.add_parser("repair")
@@ -311,10 +349,18 @@ def main(argv=None):
     args = parser.parse_args(argv)
     run = args.run.resolve()
     if args.action == "start":
+        if args.agent:
+            # Settle these once, as the adapter would. Later turns, also of check and repair, take them from run.json.
+            args.model = args.model or os.getenv("CLAUDE_MODEL")
+            args.claude_alias = args.claude_alias or os.getenv("CLAUDE_ALIAS") or "claude"
+        elif args.effort or args.claude_alias:
+            parser.error("--effort and --claude-alias require --agent")
         try:
             state = prepare(args.case.resolve(), run, args.config.resolve(), args.model, args.round3)
         except (OSError, ValueError) as error:
             parser.error(str(error))
+        if args.agent:
+            state.update(agent=args.agent, effort=args.effort or "high", claude_alias=args.claude_alias)
         role, feedback = "model", ""
     else:
         try:
