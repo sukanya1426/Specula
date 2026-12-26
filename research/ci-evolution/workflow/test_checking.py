@@ -110,7 +110,7 @@ class PipelineTest(unittest.TestCase):
 
     def run_case(self, argv):
         with (
-            patch.dict(os.environ, TLA2TOOLS=str(self.case / "spec/base.tla")),
+            patch.dict(os.environ, TLA2TOOLS=str(self.case / "spec/base.tla"), CODEX_HOME=str(self.out.parent)),
             patch.object(run.subprocess, "run", side_effect=self.fake),
             patch.object(checking, "install", side_effect=self.setup_tools),
             patch.object(checking, "inventory"),
