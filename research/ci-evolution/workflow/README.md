@@ -7,7 +7,7 @@ Update a model and its properties for one code change, then use them to find bug
 | [Model](model.md) | [Action notes](../assumption-maintenance/action-notes/SKILL.md), [scope](skills/update-scope.md), [assumptions](../assumption-maintenance/review-assumptions/SKILL.md) | A revised `spec/` with its action notes refreshed |
 | [Action testing](actions.md) | [Faithfulness](skills/spec-code-faithfulness.md) | The model repaired where it differs from the code |
 | [Properties and model checking](properties-and-checking.md) | [Property update](../invariant-evolution/property-update/SKILL.md), [TLC Watch](watch/README.md) | Properties that fit the new code, checked with TLC, plus model repairs with evidence |
-| [Bugs](bugs.md) | none | One list of the bugs that all steps found, in `bugs.md` |
+| [Bugs](bugs.md) | [Bug origin](skills/bug-origin.md) | One list of the bugs that all steps found, in `bugs.md` |
 
 Every step may build and run the code, write tests and run TLC. No step may change a guard, a bound or a property just to make a check pass. A step receives the suite of the step before it, whose action notes carry its assumptions, but not its report or conversation. Only the last step also gets the earlier reports, so that it looks for new bugs and can collect all of them. The runner fails a turn that changes `old-spec/`, `model-scope.md` or `update.patch`. The workspaces share a host and do not provide read isolation.
 
@@ -41,6 +41,19 @@ Read **`bugs.md`** in the run directory first. For each bug it says what goes wr
 
 The run directory also holds the exact prompts, session IDs, command events and check logs. Keep it private. Exit 0 means the workflow completed. It makes no claim of model equivalence. Exit 2 on a completed run with `needs_review` indicates a listed bug, a failed check or a finding of the TLC review. Inspect `run.json` and the corresponding log.
 
+## What did this update break?
+
+Only the final bug step reports [bug origins](skills/bug-origin.md). In the default workflow, it reviews earlier findings alongside its own and counts each root cause once in `bugs.md`, even if several properties failed.
+
+| Origin | What the comparison of the two code revisions showed |
+|---|---|
+| `INTRODUCED` | The update added the defect, for example by passing an input that violates a function's contract. |
+| `NEWLY_EXPOSED` | The defect already existed, but the update opened the first path to it. |
+| `PRE_EXISTING` | The failure was already possible, even if the update made it more likely. |
+| `UNKNOWN` | There was not enough evidence to tell. |
+
+For example, if a more detailed model reveals a race that both code revisions allow, the race is `PRE_EXISTING`. Check the reason on each finding: the agent can infer the origin from source code without running both versions. The labels do not change the review status or exit code.
+
 ## Read the check, or run it again
 
 Read the latest `checking-NN/report.md`, `.runs/evidence.csv` and `.runs/report.json` inside the indicated directory. To check a finished run again, use the following command. The bug step follows if the config has one.
@@ -73,7 +86,7 @@ The config names the steps that run. Remove the entry of a step to leave it out.
 - [separate-properties.json](separate-properties.json) updates the [properties](properties.md) in a session of their own and ends with a [TLC review](checking.md).
 - [three-steps.json](three-steps.json) updates the [model and its properties](update.md) in one session, tests the actions, and ends with a [review](review.md) that questions the properties and searches with TLC.
 
-Add `"bugs": []` to either of them to look for bugs at the end. A config without `checking` runs without TLC review and does not need `TLA2TOOLS`. `--round3` adds the review to such a run.
+Add `"bugs": ["skills/bug-origin.md"]` to either configuration to look for bugs at the end and report their origins. Use `"bugs": []` for bug hunting without the origin counts. A config without `checking` runs without TLC review and does not need `TLA2TOOLS`. `--round3` adds the review to such a run.
 
 Copy [default.json](default.json) beside it and pass `--config experiment.json`. Replace a skill path to try a different method, or remove it to disable that guidance. `prompts` replaces the instructions of a step by another file of this directory. Paths are relative to the configuration file. An empty list keeps the role instructions alone. The skills in `skills/` are versions of the research skills without their limits on scope and checking.
 

@@ -13,6 +13,8 @@
   "checking": [
     "../invariant-evolution/property-update/SKILL.md"
   ],
-  "bugs": [],
+  "bugs": [
+    "skills/bug-origin.md"
+  ],
   "checks": {}
 }
