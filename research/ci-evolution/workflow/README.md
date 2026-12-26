@@ -83,6 +83,8 @@ A run can stop early, for example after Ctrl-C, a crash, a usage limit or a fail
 python3 run.py resume /path/to/new-run
 ```
 
+Ctrl-C marks the run as `interrupted` in `run.json` and prints this command. After a harder kill, `run.json` still says `running`, and `resume` works all the same.
+
 Finished steps are not run again. The interrupted step continues in its own session and workspace, as a new turn. The model and the other settings stay those of the run. This also works for an interrupted `check` or `repair`.
 
 The interrupted step starts over in a new session and a fresh workspace if its session was not saved or if its inputs were changed. Use `--fresh-context` to start it over yourself, for example when the session fails again and again. The old workspace stays in the run directory: as `NN-role.interrupted/` for the model and property steps, and under its own name for the others. `NN-role.before/` holds the suite that a step started with.

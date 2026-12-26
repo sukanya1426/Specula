@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import subprocess
 from contextlib import contextmanager
@@ -578,6 +579,11 @@ def execute(run, state, fresh_context=False):
         if isinstance(error, RejectedResult):
             state["step"].update(done=False, problem=str(error))
         raise SystemExit(f"{error} (see {run}). Use resume to continue the run") from error
+    except KeyboardInterrupt:
+        state["status"] = "interrupted"
+        command = shlex.join(["python3", str(HERE / "run.py"), "resume", str(run)])
+        print(f"\nInterrupted. Continue the run with:\n{command}")
+        return 130
     finally:
         save(run, state)
         print(cost.describe(cost.total(state)))
@@ -590,4 +596,7 @@ def execute(run, state, fresh_context=False):
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        raise SystemExit("Interrupted") from None

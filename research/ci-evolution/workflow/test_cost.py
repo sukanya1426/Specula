@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stdout, suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -179,6 +179,13 @@ class CostTest(Fixture):
         self.assertEqual(self.codex(codex_tokens(2, LARGE), model="known", session="main"), {})
         self.assertEqual(self.codex(), {})
 
+    def test_codex_continues_a_session_that_it_compressed(self):
+        self.rollout("main", [codex_tokens(1, LARGE)])
+        path = self.root / "codex/sessions/2026/12/26/rollout-main.jsonl"
+        path.rename(f"{path}.zst")
+        self.assertTrue(cost.session_saved({}, "main"))
+        self.assertFalse(cost.session_saved({}, "other"))
+
     def test_claude_takes_the_usage_of_the_adapter(self):
         usage = self.claude(SUCCESS, total_cost_usd=0.5, model_usage={"m": claude_model(0.5, costBasis="list")})
         self.assertEqual(
@@ -338,29 +345,28 @@ class RunnerTest(Fixture):
         self.assertEqual((state["status"], state["cost"]), ("failed", {"usd": 0.75, "complete": False}))
 
     def test_failed_turns_keep_their_cost(self):
-        for failure, raised in (
-            (subprocess.CalledProcessError(1, "claude-code.sh"), SystemExit),
-            (KeyboardInterrupt(), KeyboardInterrupt),
+        for failure, status in (
+            (subprocess.CalledProcessError(1, "claude-code.sh"), "failed"),
+            (KeyboardInterrupt(), "interrupted"),
         ):
-            with self.subTest(failure=failure), redirect_stdout(io.StringIO()) as output:
-                self.failure, self.out = failure, self.root / f"run-{raised.__name__}"
+            with self.subTest(status=status), redirect_stdout(io.StringIO()) as output:
+                self.failure, self.out = failure, self.root / f"run-{status}"
                 self.start[2] = str(self.out)
-                with self.assertRaises(raised):
+                with suppress(SystemExit):
                     run.main(self.start)
                 state = json.loads((self.out / "run.json").read_text())
-                self.assertEqual(state["cost"], {"usd": 0.5, "complete": False})
+                self.assertEqual((state["status"], state["cost"]), (status, {"usd": 0.5, "complete": False}))
                 self.assertIn("Cost: $0.50 (incomplete)", output.getvalue())
 
     def test_resume_keeps_the_cost_of_the_interrupted_turn(self):
-        with patch.object(cost, "finish", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+        with patch.object(cost, "finish", side_effect=KeyboardInterrupt):
             self.main(*self.start)
         _, output, state = self.main("resume", str(self.out))
         self.assertEqual([entry["cost_usd"] for entry in state["usage"].values()], [0.5, 0.5])
         self.assertIsNone(state["usage"]["01-model"]["seconds"])
         self.assertIn("Cost: $1.00\n", output)
         self.failure = KeyboardInterrupt()
-        with self.assertRaises(KeyboardInterrupt):
-            self.main("repair", str(self.out), "model", "again")
+        self.main("repair", str(self.out), "model", "again")
         self.failure = None
         _, _, state = self.main("resume", str(self.out))
         self.assertIsNotNone(state["usage"]["03-model"]["seconds"])

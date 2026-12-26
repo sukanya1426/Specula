@@ -180,10 +180,13 @@ def codex_sessions():
 
 
 def session_saved(state, session):
-    """Whether the agent can continue the session. One that was killed at its start is not saved."""
+    """Whether the agent can continue the session. One that was killed at its start is not saved.
+
+    Codex compresses old session files to .jsonl.zst and still continues them.
+    """
     if state.get("agent"):
         return claude_totals(state, session) is not None
-    return any(codex_sessions().rglob(f"rollout-*{session}.jsonl"))
+    return any(codex_sessions().rglob(f"rollout-*{session}.jsonl*"))
 
 
 def claude_totals(state, session):

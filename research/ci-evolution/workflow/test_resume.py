@@ -4,6 +4,8 @@ import fcntl
 import io
 import json
 import os
+import runpy
+import shlex
 import shutil
 import subprocess
 import unittest
@@ -130,8 +132,15 @@ class ResumeTest(unittest.TestCase):
             raise stop
 
         self.stop[role] = act
-        with self.assertRaises((KeyboardInterrupt, SystemExit)):
-            run.main(list(argv or self.start))
+        if stop is KeyboardInterrupt:
+            self.stopped(*(argv or self.start))
+        else:
+            with self.assertRaises(SystemExit):
+                run.main(list(argv or self.start))
+
+    def stopped(self, *argv):
+        self.assertEqual(run.main(list(argv)), 130)
+        self.assertEqual(self.state()["status"], "interrupted")
 
     def roles(self):
         return [(role, how) for role, how, _ in self.turns]
@@ -163,6 +172,21 @@ class ResumeTest(unittest.TestCase):
                 diff = (self.out / f"{index + 2:02}-{role}.diff").read_text()
                 self.assertIn(f"+{role}\n", diff)
                 self.assertEqual(diff.count("+old"), 0)
+
+    def test_the_printed_command_resumes_the_run(self):
+        self.out = self.root / "my run"
+        self.start[2] = str(self.out)
+        self.interrupt("actions")
+        lines = self.output.getvalue().splitlines()
+        command = shlex.split(lines[lines.index("Interrupted. Continue the run with:") + 1])
+        self.assertEqual(command[:2], ["python3", run.__file__])
+        self.check_result(self.main(*command[2:]))
+
+    def test_interrupted_before_the_run_started(self):
+        argv = patch("sys.argv", ["run.py", *self.start])
+        stop = patch("shutil.copytree", side_effect=KeyboardInterrupt)
+        with argv, stop, self.assertRaisesRegex(SystemExit, "Interrupted"):
+            runpy.run_path(run.__file__, run_name="__main__")
 
     def test_interrupted_twice(self):
         self.interrupt("actions", stop=subprocess.CalledProcessError(75, "agent"))
@@ -242,28 +266,25 @@ class ResumeTest(unittest.TestCase):
         self.assertNotIn("resume", [how for _, how in self.roles()])
 
     def test_a_kill_while_a_step_starts_over(self):
-        with (
-            patch.object(run, "hand_back", side_effect=[None, KeyboardInterrupt]),
-            self.assertRaises(KeyboardInterrupt),
-        ):
-            run.main(self.start)
+        with patch.object(run, "hand_back", side_effect=[None, KeyboardInterrupt]):
+            self.stopped(*self.start)
         self.assertTrue(self.state()["step"]["done"])
-        with patch.object(run, "copy_suite", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
-            run.main(["resume", str(self.out), "--fresh-context"])
+        with patch.object(run, "copy_suite", side_effect=KeyboardInterrupt):
+            self.stopped("resume", str(self.out), "--fresh-context")
         shutil.rmtree(self.out / "properties/spec")
         self.resume()
         self.assertEqual(self.roles().count(("checking", "start")), 2)
 
     def test_a_kill_while_the_model_step_starts_over(self):
         self.interrupt("model")
-        with patch.object(run, "copy_suite", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
-            run.main(["resume", str(self.out), "--fresh-context"])
+        with patch.object(run, "copy_suite", side_effect=KeyboardInterrupt):
+            self.stopped("resume", str(self.out), "--fresh-context")
         self.check_result(self.resume())
         self.assertEqual(self.candidate("01-model.interrupted/spec")["base.tla"], "old\nmodel\n")
 
     def test_a_finished_turn_does_not_need_its_session(self):
-        with patch.object(run, "hand_back", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
-            run.main(self.start)
+        with patch.object(run, "hand_back", side_effect=KeyboardInterrupt):
+            self.stopped(*self.start)
         self.forget()
         self.check_result(self.resume())
         self.assertEqual(self.roles(), [(role, "start") for role in ORDER])
