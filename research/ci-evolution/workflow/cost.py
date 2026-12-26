@@ -68,6 +68,8 @@ def codex_usage(log, model, session, started):
 
     The log only has the running total of the main thread. That is too little for prices that
     depend on the size of a request, and it leaves out subagents and turns that were killed.
+    Like token_count, it also leaves out requests that compact the context. Only the
+    token_usage_record entries have them, but older versions of Codex do not write those.
     """
     sid, reported = None, {}
     for event in events(log):
@@ -85,17 +87,21 @@ def codex_usage(log, model, session, started):
         meta = next(records, {}).get("payload") or {}
         if sid not in (meta.get("session_id"), meta.get("id")):
             continue
-        name, last = None, {}
+        name, last, recorded, counted = None, {}, [], []
         for entry in records:
             payload = entry.get("payload") or {}
             if entry.get("type") == "turn_context":
                 name = payload.get("model")
+            elif entry.get("type") == "token_usage_record":
+                if entry["timestamp"] >= since:
+                    recorded.append((payload.get("model") or name or "", payload["usage"]))
             elif payload.get("type") == "token_count" and payload.get("info"):
                 now = payload["info"]["total_token_usage"]
                 added = {key: now.get(key, 0) - last.get(key, 0) for key in (*TOKENS, CACHE_WRITES)}
                 last = now
                 if entry["timestamp"] >= since and any(added.values()):
-                    requests.append((name or "", added))
+                    counted.append((name or "", added))
+        requests += recorded or counted
         if meta.get("id") == sid:
             saved = last
     if saved is None:
@@ -103,7 +109,7 @@ def codex_usage(log, model, session, started):
         if not reported or session:
             return {}
         requests = [(model or "", reported)]
-    known = saved is None or all(saved.get(key) == reported.get(key) for key in TOKENS)
+    known = bool(saved and reported) and all(saved.get(key) == reported.get(key) for key in TOKENS)
     costs = [price(name, tokens) for name, tokens in requests]
     priced = [cost for cost in costs if cost is not None]
     return {

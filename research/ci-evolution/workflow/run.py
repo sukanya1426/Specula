@@ -186,6 +186,10 @@ def edit(run, state, role, feedback="", workspace=None):
                     stdout=stream,
                     check=True,
                 )
+        except subprocess.CalledProcessError as error:
+            if reason := failure(log):
+                raise ValueError(f"{turn} failed: {reason}") from error
+            raise
         finally:
             record_changes(run, turn, original, snapshot(work))
         sid, report, completed = None, "", False
@@ -214,6 +218,14 @@ def edit(run, state, role, feedback="", workspace=None):
     output.write_text(report + "\n")
     state.setdefault("reports", {})[role] = str(output.relative_to(run))
     save(run, state)
+
+
+def failure(log):
+    """The reason that Codex gave for a failed turn."""
+    for event in cost.events(log):
+        if event.get("type") == "turn.failed":
+            return (event.get("error") or {}).get("message")
+    return None
 
 
 def adapter_turn(run, state, resume_name, turn, work, prompt):

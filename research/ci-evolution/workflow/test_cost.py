@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import shutil
 import subprocess
 import time
 import unittest
@@ -55,14 +56,15 @@ class Fixture(unittest.TestCase):
     def write(self, *events):
         self.log.write_text("".join(json.dumps(event) + "\n" for event in events))
 
-    def rollout(self, session, totals, root="main", model="known", age=0):
-        """The session file of Codex: one running total per request."""
+    def rollout(self, session, totals, root="main", model="known", age=0, requests=()):
+        """The session file of Codex: one running total per request, and in new versions one record too."""
         when = datetime.fromtimestamp(self.started, timezone.utc) + timedelta(seconds=1 - age)
         stamp = when.strftime("%Y-%m-%dT%H:%M:%S.000Z")
         path = self.root / f"codex/sessions/2026/12/26/rollout-{session}.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
         records = [] if path.exists() else [("session_meta", {"id": session, "session_id": root})]
         records.append(("turn_context", {"model": model}))
+        records += [("token_usage_record", {"model": name, "usage": usage}) for name, usage in requests]
         records += [("event_msg", {"type": "token_count", "info": {"total_token_usage": total}}) for total in totals]
         with path.open("a") as stream:
             for kind, payload in records:
@@ -116,6 +118,25 @@ class CostTest(Fixture):
         self.assertEqual((usage["input_tokens"], usage["complete"]), (200_000, True))
         self.assertAlmostEqual(usage["cost_usd"], 0.23)
 
+    def test_codex_counts_requests_that_compact_the_context(self):
+        known = ("known", LARGE)
+        self.rollout("main", [codex_tokens(1, LARGE)], age=60, requests=[known, known])
+        self.rollout("main", [codex_tokens(2, LARGE)], requests=[known, known])
+        self.rollout("child", [codex_tokens(1, LARGE)], requests=[known, known, known])
+        usage = self.codex(codex_tokens(2, LARGE), session="main")
+        self.assertEqual((usage["input_tokens"], usage["complete"]), (1_000_000, True))
+        self.assertAlmostEqual(usage["cost_usd"], 5 * 0.23)
+
+    def test_codex_prices_a_request_by_its_own_model(self):
+        self.rollout("main", [codex_tokens(2, LARGE)], requests=[("known", LARGE), ("new", LARGE)])
+        usage = self.codex(codex_tokens(2, LARGE))
+        self.assertEqual((round(usage["cost_usd"], 6), usage["complete"]), (0.23, False))
+
+    def test_codex_killed_before_it_saved_a_total(self):
+        self.rollout("main", [], requests=[("known", LARGE)])
+        usage = self.codex()
+        self.assertEqual((round(usage["cost_usd"], 6), usage["complete"]), (0.23, False))
+
     def test_codex_adds_its_subagents_but_no_other_session(self):
         self.rollout("main", [codex_tokens(1, LARGE)])
         self.rollout("child", [codex_tokens(1, LARGE)])
@@ -153,7 +174,7 @@ class CostTest(Fixture):
 
     def test_codex_without_a_session_file(self):
         usage = self.codex(codex_tokens(1, LARGE), model="known")
-        self.assertEqual((round(usage["cost_usd"], 6), usage["complete"]), (0.23, True))
+        self.assertEqual((round(usage["cost_usd"], 6), usage["complete"]), (0.23, False))
         self.assertEqual(self.codex(codex_tokens(1, LARGE))["cost_usd"], None)
         self.assertEqual(self.codex(codex_tokens(2, LARGE), model="known", session="main"), {})
         self.assertEqual(self.codex(), {})
@@ -285,6 +306,25 @@ class RunnerTest(Fixture):
         self.assertEqual((code, state["usage"]["01-model"]["input_tokens"]), (0, 200_000))
         self.assertEqual((round(state["cost"]["usd"], 6), state["cost"]["complete"]), (0.23, True))
         self.assertIn("Cost: $0.23\n", output)
+
+    def test_a_failed_codex_turn_gives_the_reason(self):
+        blocked = {"type": "turn.failed", "error": {"message": "Blocked by the safety filter."}}
+        for event, expected in (
+            (blocked, "^01-model failed: Blocked by the safety filter. "),
+            ({"type": "turn.failed"}, "exit status 1"),
+            ({"type": "turn.started"}, "exit status 1"),
+        ):
+
+            def codex(command, stdout, event=event, **kwargs):
+                print(json.dumps(event), file=stdout, flush=True)
+                raise subprocess.CalledProcessError(1, command)
+
+            with self.subTest(event=event), patch.object(run.subprocess, "run", side_effect=codex):
+                with self.assertRaisesRegex(SystemExit, expected):
+                    self.main(*self.start[:-2])
+                state = json.loads((self.out / "run.json").read_text())
+                self.assertEqual((state["status"], state["cost"]["complete"]), ("failed", False))
+            shutil.rmtree(self.out)
 
     def test_a_stopped_repair_adds_only_its_own_cost(self):
         self.main(*self.start)
