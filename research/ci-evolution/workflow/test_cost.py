@@ -198,6 +198,8 @@ class CostTest(Fixture):
         self.saved(0.75)
         self.assertEqual(self.claude(session="main", saved=saved)["cost_usd"], 0.25)
         self.assertEqual(self.claude(session="main"), {})
+        usage = cost.claude_usage(self.root, {}, "03-actions", "main", saved)
+        self.assertEqual((usage["cost_usd"], usage["complete"]), (0.25, False))
 
     def test_claude_without_any_file_of_the_adapter(self):
         self.saved(0.5)
@@ -248,6 +250,7 @@ class RunnerTest(Fixture):
         self.assertTrue(command[0].endswith("/claude-code.sh"), f"Unexpected command: {command}")
         state = json.loads((self.out / "run.json").read_text())
         self.assertFalse(state["cost"]["complete"])
+        self.assertAlmostEqual(state["usage"][state["turns"][-1]]["started"], time.time(), delta=60)
         turn = state["turns"][-1]
         self.saved(self.usd)
         if self.failure:
@@ -307,6 +310,20 @@ class RunnerTest(Fixture):
                 state = json.loads((self.out / "run.json").read_text())
                 self.assertEqual(state["cost"], {"usd": 0.5, "complete": False})
                 self.assertIn("Cost: $0.50 (incomplete)", output.getvalue())
+
+    def test_resume_keeps_the_cost_of_the_interrupted_turn(self):
+        with patch.object(cost, "finish", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.main(*self.start)
+        _, output, state = self.main("resume", str(self.out))
+        self.assertEqual([entry["cost_usd"] for entry in state["usage"].values()], [0.5, 0.5])
+        self.assertIsNone(state["usage"]["01-model"]["seconds"])
+        self.assertIn("Cost: $1.00\n", output)
+        self.failure = KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):
+            self.main("repair", str(self.out), "model", "again")
+        self.failure = None
+        _, _, state = self.main("resume", str(self.out))
+        self.assertIsNotNone(state["usage"]["03-model"]["seconds"])
 
     def test_an_accounting_error_does_not_lose_the_turn(self):
         with patch.object(cost, "claude_usage", side_effect=KeyError("tokens")):

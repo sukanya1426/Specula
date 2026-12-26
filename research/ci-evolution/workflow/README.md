@@ -55,16 +55,30 @@ The run returns `needs_review` when the final suite does not parse, or when the 
 
 ## Cost
 
-The runner prints the estimated cost of the run at the end. `run.json` holds the total under `cost`, and the time, tokens and cost of every turn under `usage`, including failed turns and repairs.
+The runner prints the estimated cost of the run at the end. `run.json` holds the total under `cost`, and the time, tokens and cost of every turn under `usage`, including failed turns and repairs. The time is missing if the runner itself was killed.
 
 - Codex reports no cost. The runner prices each request in the session files under `CODEX_HOME`, including those of subagents, at [OpenAI list prices](../../../docs/agents/codex.md#pricing-updates). It assumes the default lifetime for cache writes.
 - With `--agent claude-code`, the runner takes the estimate of Claude Code from the adapter's usage file. For a stopped turn, it reads what Claude Code saved in the session.
 
 A total marked `incomplete` leaves something out or is uncertain. This happens when a turn was stopped or failed, when a model has no known price, or when a run has turns from before the cost was recorded.
 
+## Resume
+
+A run can stop early, for example after Ctrl-C, a crash, a usage limit or a failed step. Continue it on the same machine and account:
+
+```sh
+python3 run.py resume /path/to/new-run
+```
+
+Finished steps are not run again. The interrupted step continues in its own session and workspace, as a new turn. The model and the other settings stay those of the run. This also works for an interrupted `check` or `repair`.
+
+The interrupted step starts over in a new session and a fresh workspace if its session was not saved or if its inputs were changed. Use `--fresh-context` to start it over yourself, for example when the session fails again and again. The old workspace stays in the run directory: as `NN-role.interrupted/` for the model and property steps, and under its own name for the others. `NN-role.before/` holds the suite that a step started with.
+
+`resume` refuses while the run or its agent is still working, because an agent can outlive a killed runner. A TLC call that was killed counts as incomplete, so the TLC review can then end with `needs_review`.
+
 ## Review the changes
 
-Each turn that edits the suite leaves a diff such as `01-model.diff` or `03-checking.diff`. The report of the same turn explains the changes. The suite of the model step stays in `model/spec/`.
+Each turn that edits the suite leaves a diff such as `01-model.diff` or `03-checking.diff`. The report of the same turn explains the changes. After an interruption, the diff of the resumed turn covers the whole step. The suite of the model step stays in `model/spec/`.
 
 ## Swap components
 
@@ -98,4 +112,4 @@ python3 run.py repair /path/to/new-run model "The current state merges two reque
 
 A model repair resumes the model step, archives the previous candidate in `previous-spec-*/` and runs the later steps again on the revised model. With a separate property step, `repair RUN properties "..."` resumes only that step and the ones after it. In the default flow, `check` repeats the property step in a fresh session. Feedback is manual so a counterexample can be investigated before a property changes.
 
-Run `python3 -m unittest test_run test_checking` for offline tests. Set `TLA2TOOLS` to include real TLC integration tests. Project-specific action and trace adapters and automatic routing of counterexamples remain TODOs. The [contract experiment](../model-update/delta-contract/) uses a separate multi-step protocol.
+Run `python3 -m unittest` for offline tests. Set `TLA2TOOLS` to include real TLC integration tests. Project-specific action and trace adapters and automatic routing of counterexamples remain TODOs. The [contract experiment](../model-update/delta-contract/) uses a separate multi-step protocol.

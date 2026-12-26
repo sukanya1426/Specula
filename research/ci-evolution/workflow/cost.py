@@ -19,24 +19,40 @@ TOKENS = ("input_tokens", "cached_input_tokens", "output_tokens")
 CACHE_WRITES = "cache_write_input_tokens"
 
 
+def begin(state, turn, session):
+    """Note what is needed to find the cost of the turn, even if the runner is killed."""
+    saved = claude_totals(state, session) if state.get("agent") else None
+    state.setdefault("usage", {})[turn] = {"started": time.time(), "saved": saved}
+
+
 @contextmanager
 def record(run, state, turn, session):
     """Keep the time, tokens and cost of a turn in the state, also when the turn fails."""
-    began, clock = time.time(), time.monotonic()
-    saved = claude_totals(state, session) if state.get("agent") else None
+    clock = time.monotonic()
     try:
         yield
     finally:
-        entry = {"seconds": round(time.monotonic() - clock, 1), "cost_usd": None, "complete": False}
-        try:
-            if state.get("agent"):
-                entry.update(claude_usage(run, state, turn, session, saved))
-            else:
-                entry.update(codex_usage(run / f"{turn}.jsonl", state["model"], session, began))
-        except Exception as error:  # A missing cost must not lose the work of the turn.
-            print(f"{turn}: cost unknown ({error!r})", flush=True)
-        state.setdefault("usage", {})[turn] = entry
-        state["cost"] = total(state)
+        finish(run, state, turn, session, round(time.monotonic() - clock, 1))
+
+
+def recover(run, state, turn, session):
+    """Find the cost of a turn whose runner was killed. Its time stays unknown."""
+    if "started" in state["usage"][turn]:
+        finish(run, state, turn, session, None)
+
+
+def finish(run, state, turn, session, seconds):
+    begun = state["usage"][turn]
+    entry = {"seconds": seconds, "cost_usd": None, "complete": False}
+    try:
+        if state.get("agent"):
+            entry.update(claude_usage(run, state, turn, session, begun["saved"]))
+        else:
+            entry.update(codex_usage(run / f"{turn}.jsonl", state["model"], session, begun["started"]))
+    except Exception as error:  # A missing cost must not lose the work of the turn.
+        print(f"{turn}: cost unknown ({error!r})", flush=True)
+    state["usage"][turn] = entry
+    state["cost"] = total(state)
 
 
 def total(state):
@@ -77,8 +93,7 @@ def codex_usage(log, model, session, started):
             reported = counters(event)
     since = datetime.fromtimestamp(started, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
     requests, saved = [], None
-    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-    for path in (home / "sessions").rglob("rollout-*.jsonl") if sid else ():
+    for path in codex_sessions().rglob("rollout-*.jsonl") if sid else ():
         if path.stat().st_mtime < started - 2:
             continue
         records = events(path)
@@ -130,7 +145,7 @@ def claude_usage(run, state, turn, session, saved):
     if "model_usage" not in usage:
         role = turn.split("-", 1)[1]
         resume = load(run / f"{turn}.resume.json") or load(run / f"{role}.resume.json")
-        after = claude_totals(state, resume.get("session_id"))
+        after = claude_totals(state, session or resume.get("session_id"))
         before = saved if session else {"total_cost_usd": 0, "model_usage": {}}
         if not after:
             return {}
@@ -152,6 +167,17 @@ def claude_usage(run, state, turn, session, saved):
         "cost_usd": usage["total_cost_usd"],
         "complete": completed and usage["total_cost_usd"] is not None and not guessed,
     }
+
+
+def codex_sessions():
+    return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions"
+
+
+def session_saved(state, session):
+    """Whether the agent can continue the session. One that was killed at its start is not saved."""
+    if state.get("agent"):
+        return claude_totals(state, session) is not None
+    return any(codex_sessions().rglob(f"rollout-*{session}.jsonl"))
 
 
 def claude_totals(state, session):
