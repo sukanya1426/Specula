@@ -53,6 +53,15 @@ Each check starts from a copy of `properties/spec/` with the old model and sourc
 
 The run returns `needs_review` when the final suite does not parse, or when the report flags an issue, a declared scenario lacks joint evidence, required state invariants lack measured returns, or a watched or supplied property fails. Scope, replay and temporal obligations remain subject to review. A completed check describes the explored scope only.
 
+## Cost
+
+The runner prints the estimated cost of the run at the end. `run.json` holds the total under `cost`, and the time, tokens and cost of every turn under `usage`, including failed turns and repairs.
+
+- Codex reports no cost. The runner prices each request in the session files under `CODEX_HOME`, including those of subagents, at [OpenAI list prices](../../../docs/agents/codex.md#pricing-updates). It assumes the default lifetime for cache writes.
+- With `--agent claude-code`, the runner takes the estimate of Claude Code from the adapter's usage file. For a stopped turn, it reads what Claude Code saved in the session.
+
+A total marked `incomplete` leaves something out or is uncertain. This happens when a turn was stopped or failed, when a model has no known price, or when a run has turns from before the cost was recorded.
+
 ## Review the changes
 
 Each turn that edits the suite leaves a diff such as `01-model.diff` or `03-checking.diff`. The report of the same turn explains the changes. The suite of the model step stays in `model/spec/`.

@@ -25,7 +25,7 @@ class WorkflowTest(unittest.TestCase):
         self.addCleanup(output.__exit__, None, None, None)
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.root = Path(temp.name).resolve()
         self.case = self.root / "case"
         self.out = self.root / "run"
         for name in ("old-source", "new-source", "spec"):
@@ -46,7 +46,7 @@ class WorkflowTest(unittest.TestCase):
         self.session = None
         self.tested = "updated"
         self.real_run = subprocess.run
-        env = patch.dict(os.environ, TLA2TOOLS="")
+        env = patch.dict(os.environ, TLA2TOOLS="", CODEX_HOME=str(self.root / "codex"), HOME=str(self.root))
         env.start()
         self.addCleanup(env.stop)
         cli = patch.object(run.subprocess, "run", side_effect=self.invoke)

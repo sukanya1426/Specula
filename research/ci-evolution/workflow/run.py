@@ -10,6 +10,7 @@ import subprocess
 from pathlib import Path
 
 import checking
+import cost
 
 HERE = Path(__file__).resolve().parent
 ROLES = ("model", "properties")
@@ -142,6 +143,7 @@ def edit(run, state, role, feedback="", workspace=None):
     turn = f"{len(state['turns']) + 1:02}-{role}"
     state["turns"].append(turn)
     state["status"] = f"running {turn}"
+    state["cost"] = cost.total(state)
     save(run, state)
     prompt = (run / f"{role}.prompt.md").read_text()
     if prior:
@@ -150,7 +152,8 @@ def edit(run, state, role, feedback="", workspace=None):
     original = snapshot(work)
     if state.get("agent"):
         try:
-            sid, report, log = adapter_turn(run, state, role if workspace is None else turn, turn, work, prompt)
+            with cost.record(run, state, turn, prior):
+                sid, report, log = adapter_turn(run, state, role if workspace is None else turn, turn, work, prompt)
             completed = True
         finally:
             record_changes(run, turn, original, snapshot(work))
@@ -174,7 +177,7 @@ def edit(run, state, role, feedback="", workspace=None):
             command += ["resume", prior]
         log = run / f"{turn}.jsonl"
         try:
-            with log.open("x") as stream:
+            with cost.record(run, state, turn, prior), log.open("x") as stream:
                 subprocess.run(
                     [*command, "-"],
                     input=prompt,
@@ -409,6 +412,7 @@ def main(argv=None):
         raise SystemExit(f"{error} (see {run})") from error
     finally:
         save(run, state)
+        print(cost.describe(cost.total(state)))
     if not state["checks"] and not state.get("round3_enabled"):
         print("No validation checks configured")
     for reason in state.get("round3", {}).get("review", []):
