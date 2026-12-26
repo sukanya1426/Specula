@@ -236,6 +236,16 @@ class WorkflowTest(unittest.TestCase):
         ):
             return run.main([*(extra or self.start[:3]), *(["--config", str(run.HERE / config)] if config else [])])
 
+    def test_empty_skill_lists_do_not_request_origin_counts(self):
+        config = self.root / "no-skills.json"
+        config.write_text(json.dumps({"model": [], "checking": [], "bugs": [], "checks": {}}))
+        with patch.dict(os.environ, TLA2TOOLS=str(self.case / "spec/base.tla")):
+            run.prepare(self.case, self.out, config, None)
+        for role in ("checking", "bugs"):
+            prompt = (self.out / f"{role}.prompt.md").read_text()
+            self.assertNotIn("four origins", prompt)
+            self.assertNotIn("NEWLY_EXPOSED", prompt)
+
     def test_default_hunts_bugs_last_and_collects_all_reports(self):
         self.tested = "tested"
         self.report = "NO BUGS"
@@ -243,11 +253,21 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual([role for role, _ in self.calls], ["model", "actions-02", "checking-03", "bugs-04"])
         known = (self.out / "bugs-04/known.md").read_text()
         self.assertEqual([x for x in known.splitlines() if x[:1] == "#"], ["# model", "# actions", "# checking"])
-        self.assertIn("The list", (self.out / "bugs.prompt.md").read_text())
+        bugs = (self.out / "bugs.prompt.md").read_text()
+        self.assertIn("The list", bugs)
+        self.assertEqual(bugs.count("name: bug-origin"), 1)
+        self.assertIn("counts for all four origins", bugs)
+        self.assertNotIn("preliminary", bugs.lower())
+        for label in ("INTRODUCED", "NEWLY_EXPOSED", "PRE_EXISTING", "UNKNOWN"):
+            self.assertIn(f"`{label}`", bugs)
         merged = (self.out / "checking.prompt.md").read_text()
         self.assertIn("Update the properties and check the model", merged)
         self.assertIn("name: property-update", merged)
-        self.report = "BUGS\n\n1. A retry applies an entry twice."
+        self.assertNotIn("NEWLY_EXPOSED", merged)
+        self.report = (
+            "BUGS\n\nINTRODUCED: 0 | NEWLY_EXPOSED: 0 | PRE_EXISTING: 1 | UNKNOWN: 0\n\n"
+            "1. PRE_EXISTING: A retry applies an entry twice in both revisions."
+        )
         self.assertEqual(self.run_all(None, "check", str(self.out)), 2)
         self.assertEqual([role for role, _ in self.calls][4:], ["checking-05", "bugs-06"])
         self.assertEqual((self.out / "bugs.md").read_text().strip(), self.report)
@@ -262,6 +282,7 @@ class WorkflowTest(unittest.TestCase):
             self.calls, self.out = [], self.root / name
             self.assertEqual(self.run_all(name, "start", str(self.case), str(self.out)), 0)
             self.assertEqual([role for role, _ in self.calls], steps)
+            self.assertNotIn("NEWLY_EXPOSED", (self.out / "checking.prompt.md").read_text(), name)
         prompt = (self.root / "three-steps.json/model.prompt.md").read_text()
         self.assertIn("Update the model and its properties", prompt)
         self.assertIn("Question them with fresh eyes", (self.root / "three-steps.json/checking.prompt.md").read_text())
