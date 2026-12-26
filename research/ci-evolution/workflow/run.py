@@ -2,11 +2,13 @@
 
 import argparse
 import difflib
+import fcntl
 import hashlib
 import json
 import os
 import shutil
 import subprocess
+from contextlib import contextmanager
 from pathlib import Path
 
 import checking
@@ -16,12 +18,36 @@ HERE = Path(__file__).resolve().parent
 ROLES = ("model", "properties")
 STEPS = ("model", "actions", "properties", "checking", "bugs")
 INPUTS = ("old-spec", "model-scope.md", "update.patch")
+REVISED = "The behavior model was revised. Review the fresh copy and reapply all justified property edits."
+INTERRUPTED = (
+    "The last turn of this session stopped before it was finished. Keep the work that is done, stop commands of that "
+    "turn that still run, and finish the rest.\n"
+)
+
+
+class RejectedResult(ValueError):
+    """The turn finished, but its suite cannot be used."""
 
 
 def save(run, state):
     tmp = run / "run.json.tmp"
     tmp.write_text(json.dumps(state, indent=2) + "\n")
     tmp.replace(run / "run.json")
+
+
+@contextmanager
+def locked(path):
+    """Hold a file of the run. A process that has it as input or output holds it too, after the runner is killed."""
+    with path.open("a+") as stream:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit(f"The run or its agent is still working, see {path}") from None
+        yield stream
+
+
+def agent_file(run, state, turn):
+    return run / (f"{turn}.prompt.md" if state.get("agent") else f"{turn}.jsonl")
 
 
 def copy_input(src, dst):
@@ -85,6 +111,7 @@ def prepare(case, run, config, model, review=False):
 
 def fill(run, work, spec=None):
     """Give a step untouched sources and a suite without the state files of earlier TLC runs."""
+    shutil.rmtree(work, ignore_errors=True)
     shutil.copytree(run / "inputs", work)
     (work / "work").mkdir()
     if spec:
@@ -92,6 +119,7 @@ def fill(run, work, spec=None):
 
 
 def copy_suite(src, dst):
+    shutil.rmtree(dst, ignore_errors=True)
     shutil.copytree(src, dst, ignore=shutil.ignore_patterns("states", "*_TTrace_*"))
 
 
@@ -101,14 +129,14 @@ def protected(work):
     if work.name.startswith("checking-"):
         names += ["tools", "tlc", "observer.py", "history.py"]
     roots = [work / name for name in names]
-    result = {}
+    result = hashlib.sha256()
     for root in roots:
-        for p in [root, *root.rglob("*")] if root.is_dir() else [root]:
+        for p in [root, *sorted(root.rglob("*"))] if root.is_dir() else [root]:
             if p.is_symlink():
                 raise ValueError(f"Unexpected symlink {p}")
             if p.is_file():
-                result[p.relative_to(work)] = hashlib.sha256(p.read_bytes()).digest()
-    return result
+                result.update(f"{p.relative_to(work)}\0{hashlib.sha256(p.read_bytes()).hexdigest()}\n".encode())
+    return result.hexdigest()
 
 
 def snapshot(work):
@@ -137,23 +165,45 @@ def record_changes(run, turn, before, after):
 
 
 def edit(run, state, role, feedback="", workspace=None):
+    step = state.get("step")
+    if step and step["done"]:
+        return
     work = workspace or (run / role)
-    before = protected(work)
-    prior = state["sessions"].get(role) if workspace is None else None
     turn = f"{len(state['turns']) + 1:02}-{role}"
+    if step:
+        if step["session"]:
+            problem = step.pop("problem", None)
+            feedback += "\n" + (f"The result of the last turn was rejected: {problem}\n" if problem else INTERRUPTED)
+    else:
+        step = {
+            "role": role,
+            "workspace": work.name,
+            "session": state["sessions"].get(role) if workspace is None else None,
+            "resume": role if workspace is None else turn,
+            "before": f"{turn}.before",
+            "inputs": protected(work),
+            "done": False,
+        }
+        copy_suite(work / "spec", run / step["before"] / "spec")
+        state["step"] = step
+    prior = step["session"]
+    step["turn"] = turn
     state["turns"].append(turn)
+    cost.begin(state, turn, prior)
     state["status"] = f"running {turn}"
     state["cost"] = cost.total(state)
     save(run, state)
     prompt = (run / f"{role}.prompt.md").read_text()
     if prior:
         prompt += "\n\nResume this role. Reread the current files before editing.\n" + feedback
+    elif role in state["feedback"]:
+        prompt += "\n\nspec/ holds the result of an earlier session. Revise it for this feedback.\n" + feedback
     print(f"{turn} {'resume' if prior else 'start'}", flush=True)
-    original = snapshot(work)
+    original = snapshot(run / step["before"])
     if state.get("agent"):
         try:
             with cost.record(run, state, turn, prior):
-                sid, report, log = adapter_turn(run, state, role if workspace is None else turn, turn, work, prompt)
+                sid, report, log = adapter_turn(run, state, step["resume"], turn, work, prompt)
             completed = True
         finally:
             record_changes(run, turn, original, snapshot(work))
@@ -175,9 +225,9 @@ def edit(run, state, role, feedback="", workspace=None):
             command += ["--model", state["model"]]
         if prior:
             command += ["resume", prior]
-        log = run / f"{turn}.jsonl"
+        log = agent_file(run, state, turn)
         try:
-            with cost.record(run, state, turn, prior), log.open("x") as stream:
+            with cost.record(run, state, turn, prior), locked(log) as stream:
                 subprocess.run(
                     [*command, "-"],
                     input=prompt,
@@ -206,17 +256,18 @@ def edit(run, state, role, feedback="", workspace=None):
         raise ValueError(f"Incomplete turn, see {log}")
     if (prior and sid != prior) or (not prior and sid in state["sessions"].values()):
         raise ValueError(f"Unexpected session for {turn}")
-    if protected(work) != before:
+    if protected(work) != step["inputs"]:
         raise ValueError(f"{turn} changed its inputs")
     base = work / "spec/base.tla"
     if base.is_symlink():
-        raise ValueError(f"{turn} left a symlink at spec/base.tla")
-    if not base.read_text().strip():
-        raise ValueError(f"{turn} left an empty model")
+        raise RejectedResult(f"{turn} left a symlink at spec/base.tla")
+    if not base.is_file() or not base.read_text().strip():
+        raise RejectedResult(f"{turn} left an empty model")
     state["sessions"][role] = sid
     output = work / "report.md" if workspace else run / f"{role}.md"
     output.write_text(report + "\n")
     state.setdefault("reports", {})[role] = str(output.relative_to(run))
+    step["done"] = True
     save(run, state)
 
 
@@ -234,7 +285,7 @@ def adapter_turn(run, state, resume_name, turn, work, prompt):
     A session keeps its resume state in run/<resume_name>.resume.json: the model and property roles reuse theirs
     on repair, and every turn of the other steps starts a session of its own.
     """
-    prompt_file, log = run / f"{turn}.prompt.md", run / f"{turn}.log"
+    prompt_file, log = agent_file(run, state, turn), run / f"{turn}.log"
     prompt_file.write_text(prompt)
     resume = run / f"{resume_name}.resume.json"
     command = [
@@ -248,24 +299,99 @@ def adapter_turn(run, state, resume_name, turn, work, prompt):
     ]
     if state.get("claude_alias"):
         command.append(f"--claude-alias={state['claude_alias']}")
-    subprocess.run(command, cwd=work, stdin=subprocess.DEVNULL, check=True)
+    with locked(prompt_file) as stream:
+        subprocess.run(command, cwd=work, stdin=stream, check=True)
     answer = run / f"{turn}.last-message.txt"
     report = answer.read_text().strip() if answer.is_file() else ""
     sid = json.loads(resume.read_text()).get("session_id") if resume.is_file() else None
     return sid, report, log
 
 
+def session_of(run, state, step):
+    """The session of an interrupted turn, if the agent saved it and no other step uses it."""
+    sid = step["session"]
+    if not sid and state.get("agent"):
+        sid = cost.load(run / f"{step['resume']}.resume.json").get("session_id")
+    elif not sid and (log := run / f"{step['turn']}.jsonl").is_file():
+        sid = next((event["thread_id"] for event in cost.events(log) if event.get("type") == "thread.started"), None)
+    others = [other for role, other in state["sessions"].items() if role != step["role"]]
+    return sid if sid and sid not in others and cost.session_saved(state, sid) else None
+
+
+def reopen(run, state, fresh):
+    """Continue the session of an interrupted turn. Without one, or with changed inputs, begin its step again."""
+    step = state.get("step")
+    if not step:
+        return
+    with locked(agent_file(run, state, step["turn"])):
+        pass
+    fresh = fresh or step.get("restart")
+    if step["done"] and not fresh:
+        return
+    cost.recover(run, state, step["turn"], step["session"])
+    work = run / step["workspace"]
+    if not fresh:
+        step["session"] = session_of(run, state, step)
+        try:
+            unchanged = protected(work) == step["inputs"]
+        except ValueError:
+            unchanged = False
+        if step["session"] and unchanged:
+            return
+        reason = "its inputs were changed" if step["session"] else "it has no session to continue"
+        print(f"{step['turn']} starts over: {reason}", flush=True)
+    step["restart"] = True
+    save(run, state)
+    if step["role"] in ROLES:
+        # These steps keep one workspace and one session file for the whole run.
+        aside = run / f"{step['turn']}.interrupted"
+        if work.exists() and not aside.exists():
+            work.rename(aside)
+        fill(run, work, run / step["before"] / "spec")
+        resume = run / f"{step['resume']}.resume.json"
+        if resume.exists():
+            resume.rename(run / f"{step['turn']}.resume.json")
+        state["sessions"].pop(step["role"], None)
+    else:
+        copy_suite(run / step["before"] / "spec", run / "properties/spec")
+    del state["step"]
+    save(run, state)
+
+
+def open_workspace(run, state, role, spec):
+    if "step" in state:
+        return run / state["step"]["workspace"], False
+    work = run / f"{role}-{len(state['turns']) + 1:02}"
+    fill(run, work, spec)
+    return work, True
+
+
+def update_model(run, state):
+    edit(run, state, "model", state["feedback"].get("model", ""))
+    target = run / "properties/spec"
+    previous = run / f"previous-spec-{len(state['turns']):02}"
+    if "model" in state["feedback"] and target.exists() and not previous.exists():
+        target.rename(previous)
+    copy_suite(run / "model/spec", target)
+
+
+def update_properties(run, state):
+    edit(run, state, "properties", state["feedback"].get("properties", REVISED if state["feedback"] else ""))
+
+
 def test_actions(run, state):
     """Compare the model with the real code in a fresh workspace and hand back the repaired suite."""
-    work = run / f"actions-{len(state['turns']) + 1:02}"
-    fill(run, work, run / "model/spec")
+    work, _ = open_workspace(run, state, "actions", run / "model/spec")
     edit(run, state, "actions", workspace=work)
     hand_back(run, work)
 
 
 def validate(run, state):
+    state["status"] = "validating"
+    save(run, state)
     spec = run / "properties/spec"
     folder = run / f"checks-{len(state['turns']):02}"
+    shutil.rmtree(folder, ignore_errors=True)
     folder.mkdir()
     checks = {}
     if jar := state.get("tla2tools"):
@@ -299,18 +425,15 @@ def validate(run, state):
 
 def check_candidate(run, state):
     """Review the suite in a fresh workspace. Its fixes become part of the candidate."""
-    name = f"checking-{len(state['turns']) + 1:02}"
-    work = run / name
-    fill(run, work, run / "properties/spec")
-    info = {"workspace": name, "report": f"{name}/report.md"}
-    state["round3"] = info
-    info["tlc_sha256"] = checking.install(work, state.get("tla2tools"))
+    work, new = open_workspace(run, state, "checking", run / "properties/spec")
+    if new:
+        state["round3"] = {"workspace": work.name, "report": f"{work.name}/report.md"}
+        state["round3"]["tlc_sha256"] = checking.install(work, state.get("tla2tools"))
     edit(run, state, "checking", workspace=work)
     checking.inventory(work)
-    info.update(checking.finalize(work, (work / "report.md").read_text()))
+    state["round3"].update(checking.finalize(work, (work / "report.md").read_text()))
     hand_back(run, work)
     print("TLC review:", work / "report.md", work / ".runs/report.json")
-    return bool(info["review"])
 
 
 def hand_back(run, work):
@@ -318,11 +441,11 @@ def hand_back(run, work):
     before = snapshot(run / "properties")
     after = snapshot(work)
     if "base.tla" not in after:
-        raise ValueError(f"{work.name} must include a regular file named spec/base.tla")
+        raise RejectedResult(f"{work.name} must include a regular file named spec/base.tla")
     removed = before.keys() - after.keys()
     for name in removed:
         if (work / "spec" / name).is_symlink():
-            raise ValueError(f"{work.name} replaced spec/{name} with a symlink")
+            raise RejectedResult(f"{work.name} replaced spec/{name} with a symlink")
     # Remove old names first so case-only renames work on case-insensitive filesystems.
     for name in removed:
         (run / "properties/spec" / name).unlink()
@@ -332,15 +455,47 @@ def hand_back(run, work):
 
 def find_bugs(run, state):
     """Look for bugs in a fresh workspace and collect those of all steps in one list."""
-    work = run / f"bugs-{len(state['turns']) + 1:02}"
-    fill(run, work, run / "properties/spec")
-    known = [f"# {role}\n\n{(run / path).read_text()}" for role, path in state["reports"].items() if role != "bugs"]
-    (work / "known.md").write_text("\n".join(known))
+    work, new = open_workspace(run, state, "bugs", run / "properties/spec")
+    if new:
+        reports = [(role, path) for role, path in state["reports"].items() if role != "bugs"]
+        known = [f"# {role}\n\n{(run / path).read_text()}" for role, path in reports]
+        (work / "known.md").write_text("\n".join(known))
     edit(run, state, "bugs", workspace=work)
     hand_back(run, work)
     shutil.copyfile(work / "report.md", run / "bugs.md")
     print("Bugs:", run / "bugs.md")
-    return (run / "bugs.md").read_text().splitlines()[0].strip("#* ") != "NO BUGS"
+
+
+def plan(state, first, feedback=None):
+    """List the steps to run from the given one on. Each one leaves the list when it is finished."""
+    enabled = {*state["config"], "checking"} if state.get("round3_enabled") else {*state["config"]} - {"checking"}
+    state["todo"] = [step for step in STEPS[STEPS.index(first) :] if step in enabled] + ["validate"]
+    state["feedback"] = {} if feedback is None else {first: feedback}
+    state["status"] = "running"
+
+
+def run_steps(run, state):
+    steps = {
+        "model": update_model,
+        "actions": test_actions,
+        "properties": update_properties,
+        "checking": check_candidate,
+        "bugs": find_bugs,
+        "validate": validate,
+    }
+    while state["todo"]:
+        steps[state["todo"][0]](run, state)
+        del state["todo"][0]
+        state.pop("step", None)
+        save(run, state)
+
+
+def needs_review(run, state):
+    return (
+        bool(state.get("round3", {}).get("review"))
+        or "failed" in state["checks"].values()
+        or ("bugs" in state["config"] and (run / "bugs.md").read_text().splitlines()[0].strip("#* ") != "NO BUGS")
+    )
 
 
 def main(argv=None):
@@ -361,6 +516,9 @@ def main(argv=None):
     repair.add_argument("run", type=Path)
     repair.add_argument("role", choices=ROLES)
     repair.add_argument("feedback")
+    resume = commands.add_parser("resume", help="Continue an interrupted or failed run")
+    resume.add_argument("run", type=Path)
+    resume.add_argument("--fresh-context", action="store_true", help="Begin the interrupted step again")
     args = parser.parse_args(argv)
     run = args.run.resolve()
     if args.action == "start":
@@ -376,52 +534,50 @@ def main(argv=None):
             parser.error(str(error))
         if args.agent:
             state.update(agent=args.agent, effort=args.effort or "high", claude_alias=args.claude_alias)
-        role, feedback = "model", ""
-    else:
-        try:
-            state = json.loads((run / "run.json").read_text())
-        except (OSError, ValueError) as error:
-            parser.error(str(error))
-        if state["status"] not in ("completed", "needs_review"):
-            parser.error("Check or repair requires a finished pair of sessions")
-        if args.action == "check":
+    elif not (run / "run.json").is_file():
+        parser.error(f"No started run in {run}")
+    with locked(run / "run.lock"):
+        if args.action != "start":
+            try:
+                state = json.loads((run / "run.json").read_text())
+            except (OSError, ValueError) as error:
+                parser.error(str(error))
+            finished = state["status"] in ("completed", "needs_review")
+            if args.action == "resume" and finished:
+                parser.error("The run is finished. Use check or repair")
+            if args.action == "resume" and "todo" not in state:
+                parser.error("The run was started before runs could be resumed")
+            if args.action != "resume" and not finished:
+                parser.error("Check or repair requires a finished run. Use resume to finish it")
+        if args.action == "start":
+            plan(state, "model")
+        elif args.action == "check":
             state["round3_enabled"] = True
-        else:
-            role, feedback = args.role, args.feedback
-            if role not in state["sessions"]:
-                parser.error(f"No {role} session to resume")
-    if jar := os.getenv("TLA2TOOLS"):
-        state["tla2tools"] = str(Path(jar).resolve())
-    if state.get("round3_enabled") and not Path(state.get("tla2tools") or "").is_file():
-        parser.error("The TLC review requires TLA2TOOLS pointing to a local jar")
-    try:
-        if args.action != "check":
+            plan(state, "checking")
+        elif args.action == "repair":
+            if args.role not in state["sessions"]:
+                parser.error(f"No {args.role} session to resume")
+            plan(state, args.role, args.feedback)
+        if args.action in ("start", "repair"):
             state["checks"] = {}
             state.pop("round3", None)
-            if role == "model":
-                edit(run, state, "model", feedback)
-                target = run / "properties/spec"
-                if target.exists():
-                    target.rename(run / f"previous-spec-{len(state['turns']):02}")
-                copy_suite(run / "model/spec", target)
-                if "actions" in state["config"]:
-                    test_actions(run, state)
-                feedback = (
-                    "The behavior model was revised. Review the fresh copy and reapply all justified property edits."
-                )
-            if "properties" in state["config"]:
-                edit(run, state, "properties", feedback)
-        review = check_candidate(run, state) if state.get("round3_enabled") else False
-        if "bugs" in state["config"]:
-            review |= find_bugs(run, state)
-        state["status"] = "validating"
-        save(run, state)
-        validate(run, state)
-        review |= "failed" in state["checks"].values()
-        state["status"] = "needs_review" if review else "completed"
+        if jar := os.getenv("TLA2TOOLS"):
+            state["tla2tools"] = str(Path(jar).resolve())
+        if state.get("round3_enabled") and not Path(state.get("tla2tools") or "").is_file():
+            parser.error("The TLC review requires TLA2TOOLS pointing to a local jar")
+        return execute(run, state, args.action == "resume" and args.fresh_context)
+
+
+def execute(run, state, fresh_context=False):
+    try:
+        reopen(run, state, fresh_context)
+        run_steps(run, state)
+        state["status"] = "needs_review" if needs_review(run, state) else "completed"
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         state["status"] = "failed"
-        raise SystemExit(f"{error} (see {run})") from error
+        if isinstance(error, RejectedResult):
+            state["step"].update(done=False, problem=str(error))
+        raise SystemExit(f"{error} (see {run}). Use resume to continue the run") from error
     finally:
         save(run, state)
         print(cost.describe(cost.total(state)))
