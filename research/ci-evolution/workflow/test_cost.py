@@ -237,17 +237,15 @@ class RunnerTest(Fixture):
         self.start = ["start", str(case), str(self.out), "--config", str(config), "--agent", "claude-code"]
         self.usd = 0.5
         self.failure = None
-        self.actual = subprocess.run
         for patcher in (
             patch.object(run.subprocess, "run", side_effect=self.fake),
-            patch.dict(os.environ, TLA2TOOLS=""),
+            patch.dict(os.environ, TLA2TOOLS="", CLAUDE_MODEL="", CLAUDE_ALIAS=""),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
 
     def fake(self, command, **kwargs):
-        if not command[0].endswith("/claude-code.sh"):
-            return self.actual(command, **kwargs)
+        self.assertTrue(command[0].endswith("/claude-code.sh"), f"Unexpected command: {command}")
         state = json.loads((self.out / "run.json").read_text())
         self.assertFalse(state["cost"]["complete"])
         turn = state["turns"][-1]
