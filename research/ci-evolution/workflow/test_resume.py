@@ -49,8 +49,9 @@ class ResumeTest(unittest.TestCase):
         self.stop = {}
         self.on_call = lambda: None
         self.actual = subprocess.run
+        home = {"CODEX_HOME": str(self.root / "codex"), "HOME": str(self.root)}
         for patcher in (
-            patch.dict(os.environ, TLA2TOOLS=str(jar), CODEX_HOME=str(self.root / "codex"), HOME=str(self.root)),
+            patch.dict(os.environ, TLA2TOOLS=str(jar), CLAUDE_MODEL="", CLAUDE_ALIAS="", **home),
             patch.object(run.subprocess, "run", side_effect=self.fake),
             patch.object(run.checking, "install", side_effect=self.install),
             patch.object(run.checking, "inventory"),
@@ -70,6 +71,7 @@ class ResumeTest(unittest.TestCase):
             kwargs["stdout"].write(f"Semantic processing of module {command[-1][:-4]}\n")
             return subprocess.CompletedProcess(command, 0)
         if command[0] != "codex" and not command[0].endswith("/claude-code.sh"):
+            self.assertEqual(command, ["true"], "Only the configured check may really run")
             return self.actual(command, **kwargs)
         self.on_call()
         work = kwargs["cwd"]
