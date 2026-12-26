@@ -19,6 +19,10 @@ TOKENS = ("input_tokens", "cached_input_tokens", "output_tokens")
 CACHE_WRITES = "cache_write_input_tokens"
 
 
+class LimitReached(Exception):
+    """The run may not spend more, or its cost is unknown."""
+
+
 def begin(state, turn, session):
     """Note what is needed to find the cost of the turn, even if the runner is killed."""
     saved = claude_totals(state, session) if state.get("agent") else None
@@ -36,9 +40,9 @@ def record(run, state, turn, session):
 
 
 def recover(run, state, turn, session):
-    """Find the cost of a turn whose runner was killed. Its time stays unknown."""
-    if "started" in state["usage"][turn]:
-        finish(run, state, turn, session, None)
+    """Find a cost that is still missing. The time stays unknown if the runner was killed."""
+    if "started" in (usage := state["usage"][turn]):
+        finish(run, state, turn, session, usage.get("seconds"))
 
 
 def finish(run, state, turn, session, seconds):
@@ -50,9 +54,42 @@ def finish(run, state, turn, session, seconds):
         else:
             entry.update(codex_usage(run / f"{turn}.jsonl", state["model"], session, begun["started"]))
     except Exception as error:  # A missing cost must not lose the work of the turn.
+        entry["unpriced"] = True
         print(f"{turn}: cost unknown ({error!r})", flush=True)
-    state["usage"][turn] = entry
+    # An interrupted Claude Code may save its cost a moment later. Keep what recover needs.
+    state["usage"][turn] = entry if entry["cost_usd"] is not None else {**begun, **entry}
     state["cost"] = total(state)
+
+
+def left(state):
+    """What the run may still spend, or None without a limit."""
+    limit = state.get("cost_limit_usd")
+    return None if limit is None else limit - (total(state)["usd"] or 0)
+
+
+def enforce(state, running=None):
+    """Stop at the cost limit. The usage of a running turn counts too."""
+    if (rest := left(state)) is None:
+        return
+    running = running or {}
+    if any(usage.get("unpriced") for usage in (running, *state.get("usage", {}).values())):
+        raise LimitReached(
+            "The cost limit does not work, because the price of a turn is unknown. "
+            "Remove it with --cost-limit none to continue"
+        )
+    if rest - (running.get("cost_usd") or 0) < 1e-6:
+        raise LimitReached(
+            f"The run reached its cost limit of ${state['cost_limit_usd']:.2f}. Raise it with --cost-limit to continue"
+        )
+
+
+def watch(run, state, turn, session):
+    """Stop a running Codex turn at the cost limit."""
+    try:
+        usage = codex_usage(run / f"{turn}.jsonl", state["model"], session, state["usage"][turn]["started"])
+    except Exception:  # The turn goes on. Its cost is read again later.
+        return
+    enforce(state, usage)
 
 
 def total(state):
@@ -125,6 +162,7 @@ def codex_usage(log, model, session, started):
         **{key: sum(tokens.get(key, 0) for _, tokens in requests) for key in TOKENS},
         "cost_usd": math.fsum(priced) if priced else None,
         "complete": known and len(priced) == len(costs) > 0,
+        **({"unpriced": True} if len(priced) < len(costs) else {}),
     }
 
 

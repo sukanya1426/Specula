@@ -325,6 +325,16 @@ class RunnerTest(Fixture):
         _, _, state = self.main("resume", str(self.out))
         self.assertIsNotNone(state["usage"]["03-model"]["seconds"])
 
+    def test_resume_finds_a_cost_that_was_saved_late(self):
+        self.failure = KeyboardInterrupt()
+        with patch.object(cost, "claude_usage", return_value={}), self.assertRaises(KeyboardInterrupt):
+            self.main(*self.start)
+        self.failure = None
+        _, _, state = self.main("resume", str(self.out))
+        self.assertEqual([entry["cost_usd"] for entry in state["usage"].values()], [0.5, 0.5])
+        self.assertIsNotNone(state["usage"]["01-model"]["seconds"])
+        self.assertNotIn("started", state["usage"]["01-model"])
+
     def test_an_accounting_error_does_not_lose_the_turn(self):
         with patch.object(cost, "claude_usage", side_effect=KeyError("tokens")):
             code, output, state = self.main(*self.start)

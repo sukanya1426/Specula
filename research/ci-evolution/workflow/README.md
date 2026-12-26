@@ -39,7 +39,7 @@ To run every step with Claude Code instead, add `--agent claude-code`. Each turn
 
 Read **`bugs.md`** in the run directory first. For each bug it says what goes wrong, where, whether this update brought it in, and whether the evidence is a run of the real code, a TLC trace or reading. The updated suite is in **`properties/spec/`**. For the next update, copy that suite into the next input case. Review notes with an `open` line first. The ones that ask for a comparison with the code are leads for [action testing](../action-testing/).
 
-The run directory also holds the exact prompts, session IDs, command events and check logs. Keep it private. Exit 0 means the workflow completed. It makes no claim of model equivalence. Exit 2 on a completed run with `needs_review` indicates a listed bug, a failed check or a finding of the TLC review. Inspect `run.json` and the corresponding log.
+The run directory also holds the exact prompts, session IDs, command events and check logs. Keep it private. Exit 0 means the workflow completed. It makes no claim of model equivalence. Exit 2 on a completed run with `needs_review` indicates a listed bug, a failed check or a finding of the TLC review. Inspect `run.json` and the corresponding log. Exit 3 means that the run is `incomplete` because of its [cost limit](#cost-limit).
 
 ## Read the check, or run it again
 
@@ -62,9 +62,25 @@ The runner prints the estimated cost of the run at the end. `run.json` holds the
 
 A total marked `incomplete` leaves something out or is uncertain. This happens when a turn was stopped or failed, when a model has no known price, or when a run has turns from before the cost was recorded.
 
+### Cost limit
+
+Add `--cost-limit USD` to stop a run when it has cost that much. There is no limit by default.
+
+```sh
+python3 run.py start /path/to/case /path/to/new-run --cost-limit 20
+python3 run.py resume /path/to/new-run --cost-limit 30
+```
+
+A run that reaches its limit ends as `incomplete` and keeps its work. Raise the limit with `resume`, as in the second command, or remove it with `--cost-limit none`. The limit covers everything the run directory has cost, including earlier turns, `check` and `repair`. It stays in place until it is changed.
+
+- With Codex, the runner checks the cost every few seconds and stops the step. Codex saves the cost of a request only when the commands it started have finished, so the final cost can be a little higher than the limit.
+- With `--agent claude-code`, the runner checks the limit before each step. A step that has started is finished, so the final cost can be higher by up to one step. The budget option of Claude Code is not used, because it tells the model how much is left, and the model then skips checks to save money.
+- The limit uses the same estimates as above. It cannot count a Claude Code turn that was killed before it saved its cost. If the price of a model is unknown, the run stops as `incomplete`.
+- If the last agent step just reaches the limit but finishes, the run completes as usual.
+
 ## Resume
 
-A run can stop early, for example after Ctrl-C, a crash, a usage limit or a failed step. Continue it on the same machine and account:
+A run can stop early, for example after Ctrl-C, a crash, a usage limit, a cost limit or a failed step. Continue it on the same machine and account:
 
 ```sh
 python3 run.py resume /path/to/new-run
